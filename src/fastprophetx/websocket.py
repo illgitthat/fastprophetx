@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext, suppress
+from functools import partial
 from typing import Any
 from urllib.parse import quote
 
@@ -645,8 +646,7 @@ class ProphetXWebSocket:
         worker_token: int | None = None,
         worker_cancel: threading.Event | None = None,
     ) -> bool:
-        callback: Callable[..., None] | None = None
-        callback_args: tuple[Any, ...] | None = None
+        callback: Callable[[], None] | None = None
         handled = False
         with self._lock:
             if not self._is_current_generation(
@@ -691,8 +691,8 @@ class ProphetXWebSocket:
             if is_order_update:
                 handled = True
                 if self._on_order_update is not None:
-                    callback = self._on_order_update
-                    callback_args = (
+                    callback = partial(
+                        self._on_order_update,
                         payload,
                         exchange_timestamp,
                         received,
@@ -720,8 +720,8 @@ class ProphetXWebSocket:
                 )
                 handled = changed
                 if changed and self._on_update is not None:
-                    callback = self._on_update
-                    callback_args = (
+                    callback = partial(
+                        self._on_update,
                         scope[0],
                         scope[1],
                         payload,
@@ -729,8 +729,8 @@ class ProphetXWebSocket:
                         received,
                         connection_generation,
                     )
-        if callback is not None and callback_args is not None:
-            callback(*callback_args)
+        if callback is not None:
+            callback()
         return handled
 
 

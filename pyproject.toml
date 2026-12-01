@@ -26,9 +26,9 @@ Repository = "https://github.com/illgitthat/fastprophetx"
 [dependency-groups]
 dev = [
     "pre-commit>=4.3.0",
-    "pyright>=1.1.405",
     "pytest>=8.4.2",
     "ruff>=0.13.0",
+    "ty>=1.0",
 ]
 
 [build-system]
@@ -47,8 +47,8 @@ line-length = 88
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
-[tool.pyright]
+[tool.ty.environment]
+python-version = "3.14"
+
+[tool.ty.src]
 include = ["src", "tests", "scripts"]
-pythonVersion = "3.14"
-typeCheckingMode = "standard"
-reportMissingTypeStubs = false
