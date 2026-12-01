@@ -114,9 +114,7 @@ stream = ProphetXWebSocket(
     client,
     cache=store.cache,
     on_order_update=lambda payload, exchange_timestamp, received_at, generation: (
-        order_updates.put(
-            (payload, exchange_timestamp, received_at, generation)
-        )
+        order_updates.put((payload, exchange_timestamp, received_at, generation))
     ),
 )
 ```
@@ -189,7 +187,7 @@ uv run pytest
 uv run pytest -m schema
 uv run ruff check .
 uv run ruff format --check .
-uv run pyright
+uv run ty check
 uv build
 ```
 
