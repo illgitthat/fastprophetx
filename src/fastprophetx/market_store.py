@@ -209,8 +209,8 @@ class MarketStore:
         """Rebuild only markets whose selections changed; reuse the others' dicts.
 
         A change to one market (a player prop) bumps the whole event's version;
-        rebuilding every market of a large event on each change cost the arb loop
-        most of a pricing pass. Snapshots are replaced, never mutated, so an
+        rebuilding every market of a large event on each change took most of a
+        caller's read time. Snapshots are replaced, never mutated, so an
         unchanged market has the same snapshot objects.
         """
         previous = self._market_parts.get(state.event_id)
