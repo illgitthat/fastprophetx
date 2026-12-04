@@ -82,6 +82,7 @@ class ProphetXClient:
         wall_clock: Any = time.time,
         sleep: Any = time.sleep,
         random_source: Any = random.random,
+        max_requests_per_connection: int | None = 10_000,
     ) -> None:
         environment = _normalize_environment(environment)
         if not isinstance(access_key, str) or not access_key.strip():
@@ -108,10 +109,24 @@ class ProphetXClient:
         self.scheduler = scheduler or RequestScheduler(
             rate_limit_policy, clock=clock, sleep=sleep
         )
-        self._client = httpx.Client(
+        self._timeout = timeout
+        self._transport = transport
+        # The API closes an HTTP/2 connection after 20,000 requests (GOAWAY);
+        # a request in flight then fails with ConnectionTerminated although
+        # the server may have acted on it. Opening a new connection earlier
+        # avoids that. The replaced client is closed one rotation later, so
+        # requests still running on it finish.
+        self._max_requests_per_connection = max_requests_per_connection
+        self._connection_requests = 0
+        self._connection_lock = threading.Lock()
+        self._retired: httpx.Client | None = None
+        self._client = self._new_http_client()
+
+    def _new_http_client(self) -> httpx.Client:
+        return httpx.Client(
             base_url=f"{self.base_url}/",
-            timeout=timeout,
-            transport=transport,
+            timeout=self._timeout,
+            transport=self._transport,
             follow_redirects=False,
             http2=True,
             limits=httpx.Limits(
@@ -121,6 +136,21 @@ class ProphetXClient:
             ),
             headers={"Accept": "application/json", "Content-Type": "application/json"},
         )
+
+    def _http(self) -> httpx.Client:
+        """The HTTP client for the next request, replaced every
+        ``max_requests_per_connection`` requests."""
+        with self._connection_lock:
+            limit = self._max_requests_per_connection
+            if limit and self._connection_requests >= limit:
+                # A transport passed in is shared by every client: closing a
+                # retired client would close it.
+                if self._retired is not None and self._transport is None:
+                    self._retired.close()
+                self._retired, self._client = self._client, self._new_http_client()
+                self._connection_requests = 0
+            self._connection_requests += 1
+            return self._client
 
     @classmethod
     def from_credentials(
@@ -167,6 +197,8 @@ class ProphetXClient:
         if not self._closed:
             self._closed = True
             self._client.close()
+            if self._retired is not None:
+                self._retired.close()
 
     def authenticate(self) -> dict[str, Any]:
         with self._auth_lock:
@@ -875,7 +907,7 @@ class ProphetXClient:
             if token:
                 headers["Authorization"] = f"Bearer {token}"
             try:
-                response = self._client.request(method, path, headers=headers, **kwargs)
+                response = self._http().request(method, path, headers=headers, **kwargs)
             except httpx.HTTPError as exc:
                 raise TransportError(
                     f"ProphetX {method} {path} transport failed",
