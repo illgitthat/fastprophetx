@@ -591,3 +591,40 @@ def test_error_payload_is_structured_and_redacted(make_client: Any) -> None:
     assert caught.value.status == 401
     assert caught.value.code == "bad_auth"
     assert caught.value.details == {"access_token": "<redacted>"}
+
+
+def test_requests_move_to_a_new_connection_every_n_requests(monkeypatch: Any) -> None:
+    from fastprophetx import ProphetXClient
+
+    clients: list[Any] = []
+
+    class Recording(httpx.Client):
+        def __init__(self, **kwargs: Any) -> None:
+            kwargs["transport"] = httpx.MockTransport(
+                lambda _request: httpx.Response(200, json={"data": {}})
+            )
+            super().__init__(**kwargs)
+            self.sent = 0
+            clients.append(self)
+
+        def request(self, *args: Any, **kwargs: Any) -> httpx.Response:
+            self.sent += 1
+            return super().request(*args, **kwargs)
+
+    monkeypatch.setattr("fastprophetx.client.httpx.Client", Recording)
+    client = ProphetXClient(
+        "public-test-key",
+        "private-test-key",
+        environment="sandbox",
+        max_requests_per_connection=2,
+        scheduler=RequestScheduler(
+            RateLimitPolicy(requests_per_second=1_000_000, market_path_spacing=0)
+        ),
+    )
+    for _ in range(5):
+        client._request("GET", "v1/ping", authenticated=False)
+    assert [c.sent for c in clients] == [2, 2, 1]
+    # The replaced client stays open one rotation, for requests still running.
+    assert clients[0].is_closed and not clients[1].is_closed
+    client.close()
+    assert all(c.is_closed for c in clients)
