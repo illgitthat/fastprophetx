@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
-from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from .models import DepthLevel
@@ -51,7 +50,14 @@ def normalize_selection_levels(
     *,
     strict: bool = False,
 ) -> tuple[DepthLevel, ...]:
-    """Normalize v4 levels while keeping quantity authoritative and raw data."""
+    """Normalize v4 levels, keeping the raw data.
+
+    A level needs a numeric ``price`` and a positive ``quantity``. ``value``
+    (the amount that can be staked) is kept when numeric; it is at most
+    ``quantity`` converted at ``price`` and lower once part of the level has
+    filled, so the two fields normally differ. A level whose ``value`` exceeds
+    that conversion is marked ``inconsistent`` and, with ``strict``, raises.
+    """
 
     normalized: list[DepthLevel] = []
     for level in levels:
@@ -92,10 +98,8 @@ def normalize_selection_levels(
         )
         inconsistent = False
         if value is not None:
-            try:
-                inconsistent = Decimal(str(quantity)) != Decimal(str(raw_value))
-            except InvalidOperation:
-                inconsistent = True
+            ceiling = profit_to_stake(float_quantity, int_price)
+            inconsistent = not math.isfinite(value) or value > ceiling + 0.01
         if strict and inconsistent:
             raise ValueError("selection quantity and value are inconsistent")
         normalized.append(
