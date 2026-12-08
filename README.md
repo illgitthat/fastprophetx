@@ -95,6 +95,12 @@ finally:
     stream.close()
 ```
 
+Each price level is a `DepthLevel`. Its `value` is the amount that can be
+staked at that price now; `quantity` is the API's legacy field, the resting
+orders' original stake in their own terms (what a taker would win, and it still
+counts stake already filled). Size from `DepthLevel.available`, which returns
+`value` and falls back to converting `quantity` when a level has none.
+
 Pass exact `(event_id, subtype)` pairs to subscribe to player-prop channels.
 
 ## Private order updates

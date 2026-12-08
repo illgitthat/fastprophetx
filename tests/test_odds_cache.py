@@ -30,13 +30,34 @@ def test_odds_math() -> None:
     assert profit_to_stake(100, 200) == pytest.approx(50)
 
 
-def test_depth_quantity_primary_and_strict_mismatch() -> None:
-    raw = {"price": -110, "quantity": 4, "value": 3.64, "extra": "kept"}
-    level = normalize_selection_levels([raw])[0]
-    assert level.quantity == 4
-    assert level.value == 3.64
-    assert level.inconsistent is True
-    assert level.raw == raw
+@pytest.mark.parametrize(
+    ("price", "quantity", "value", "available"),
+    [
+        # Untouched levels: value is quantity converted at the price.
+        (-680, 30, 204, 204),
+        (425, 8.1, 1.91, 1.91),
+        # The API's documented example: part of the level has filled.
+        (-132, 1536.62, 1387.08, 1387.08),
+        # No value on the level: converted from quantity.
+        (-680, 30, None, 204),
+        (260, 30, None, 30 * 100 / 260),
+    ],
+)
+def test_depth_level_available_is_the_amount_that_can_be_staked(
+    price, quantity, value, available
+) -> None:
+    raw = {"price": price, "quantity": quantity, "extra": "kept"}
+    if value is not None:
+        raw["value"] = value
+    level = normalize_selection_levels([raw], strict=True)[0]
+    assert (level.quantity, level.value, level.raw) == (quantity, value, raw)
+    assert level.inconsistent is False
+    assert level.available == pytest.approx(available)
+
+
+def test_value_above_what_quantity_converts_to_is_inconsistent() -> None:
+    raw = {"price": -110, "quantity": 4, "value": 5}  # 4 converts to 4.40
+    assert normalize_selection_levels([raw])[0].inconsistent is True
     with pytest.raises(ValueError, match="inconsistent"):
         normalize_selection_levels([raw], strict=True)
 
@@ -52,7 +73,7 @@ def test_strict_update_failure_is_transactional_and_sequence_retryable() -> None
                 "outcome_id": 1,
                 "price": 105,
                 "quantity": 2,
-                "value": 2,
+                "value": 1.9,
             },
             {
                 "market_id": 10,
@@ -60,7 +81,7 @@ def test_strict_update_failure_is_transactional_and_sequence_retryable() -> None
                 "outcome_id": 2,
                 "price": 120,
                 "quantity": 3,
-                "value": 4,
+                "value": 4.0,
             },
         ],
     }
@@ -68,7 +89,7 @@ def test_strict_update_failure_is_transactional_and_sequence_retryable() -> None
         cache.apply_update(1, payload)
     assert cache.event_snapshot(1).known_keys == frozenset()
 
-    payload["market_selections"][1]["value"] = 3
+    payload["market_selections"][1]["value"] = 2.5
     assert cache.apply_update(1, payload) is True
     assert len(cache.event_snapshot(1).known_keys) == 2
 
