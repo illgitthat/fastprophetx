@@ -483,6 +483,11 @@ class ProphetXWebSocket:
                 worker_cancel,
             ):
                 return
+            # The feed sends no snapshot on subscribe and replays nothing, so
+            # a book read before these subscriptions were live can have missed
+            # changes. Mark every subscribed book for a REST resync; messages
+            # from here on are applied on top of it.
+            self.cache.invalidate_events(_subscription_event_ids(event_ids, pairs))
             self.cache.set_connection_state(
                 connected=True,
                 ready=True,

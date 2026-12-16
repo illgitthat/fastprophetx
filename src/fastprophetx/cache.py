@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
-import math
 import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from operator import attrgetter
 from typing import Any
 
 from .models import DepthLevel, MarketSnapshot
-from .odds import normalize_selection_levels, validate_american_odds
+from .odds import normalize_selection_levels, parse_level_price
+
+# Best price for a taker first in either price format: the highest American
+# odds, the lowest probability.
+_taker_order = attrgetter("probability")
 
 MarketKey = tuple[int, str, str, str]
 CacheCallback = Callable[[MarketSnapshot], None]
@@ -45,8 +49,8 @@ class _PreparedGroup:
     key: MarketKey
     replace_levels: bool
     normalized_levels: tuple[DepthLevel, ...]
-    deletion_prices: tuple[int, ...]
-    seen_prices: frozenset[int]
+    deletion_prices: tuple[int | float, ...]
+    seen_prices: frozenset[int | float]
 
 
 class MarketCache:
@@ -72,7 +76,7 @@ class MarketCache:
         self._known_by_event: dict[int, set[MarketKey]] = {}
         self._observed_at_by_key: dict[MarketKey, float] = {}
         self._level_changes: dict[
-            tuple[MarketKey, int],
+            tuple[MarketKey, int | float],
             tuple[float, DepthLevel | None],
         ] = {}
         self._selection_resets: dict[MarketKey, float] = {}
@@ -288,9 +292,7 @@ class MarketCache:
                     elif not was_known:
                         changed_any = True
                     continue
-                levels = tuple(
-                    sorted(depth.values(), key=lambda level: level.price, reverse=True)
-                )
+                levels = tuple(sorted(depth.values(), key=_taker_order))
                 snapshot = MarketSnapshot(
                     event_id=key[0],
                     market_id=key[1],
@@ -405,7 +407,7 @@ class MarketCache:
             event_id,
             selection_layout,
         )
-        rest_depth: dict[MarketKey, dict[int, DepthLevel]] = {}
+        rest_depth: dict[MarketKey, dict[int | float, DepthLevel]] = {}
         for key, raw_levels, _replace_levels in groups:
             rest_depth[key] = {
                 level.price: level
@@ -466,7 +468,7 @@ class MarketCache:
             }
             newer_changes_by_key: dict[
                 MarketKey,
-                list[tuple[float, int, DepthLevel | None]],
+                list[tuple[float, int | float, DepthLevel | None]],
             ] = defaultdict(list)
             for (key, price), (changed_at, level) in self._level_changes.items():
                 if key[0] == event_id and changed_at > request.started_at_monotonic:
@@ -548,13 +550,7 @@ class MarketCache:
                     self._drop_snapshot_locked(key)
                     continue
 
-                levels = tuple(
-                    sorted(
-                        depth.values(),
-                        key=lambda level: level.price,
-                        reverse=True,
-                    )
-                )
+                levels = tuple(sorted(depth.values(), key=_taker_order))
                 snapshot = MarketSnapshot(
                     event_id=key[0],
                     market_id=key[1],
@@ -840,7 +836,7 @@ def _prepare_group(
     strict: bool,
 ) -> _PreparedGroup:
     normalized = normalize_selection_levels(raw_levels, strict=strict)
-    deletion_prices: list[int] = []
+    deletion_prices: list[int | float] = []
     for raw in raw_levels:
         quantity = raw.get("quantity")
         raw_value = raw.get("value")
@@ -861,15 +857,15 @@ def _prepare_group(
         )
         if not is_deletion or raw.get("price") is None:
             continue
-        price = raw["price"]
-        if (
-            isinstance(price, bool)
-            or not isinstance(price, int | float)
-            or not math.isfinite(float(price))
-            or not float(price).is_integer()
-        ):
-            raise ValueError("selection deletion price must be a finite integer")
-        deletion_prices.append(validate_american_odds(int(price)))
+        try:
+            deletion_prices.append(parse_level_price(raw["price"]))
+        except TypeError as exc:
+            raise ValueError(
+                "selection deletion price must be whole American odds or a "
+                "probability between 0 and 1"
+            ) from exc
+        except ValueError as exc:
+            raise ValueError(f"selection deletion price is invalid: {exc}") from exc
     return _PreparedGroup(
         key=key,
         replace_levels=replace_levels,

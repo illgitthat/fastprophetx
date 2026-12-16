@@ -28,7 +28,14 @@ def sanitize(value: Any) -> Any:
 
 
 class ProphetXAPIError(RuntimeError):
-    """Base API exception."""
+    """Base API exception.
+
+    ``outcome_unknown``: a write may or may not have been applied; look the
+    order up or send it again with the same ``external_id``.
+    ``retryable``: the API reported that nothing was done (a 429, or a 503
+    with ``Retry-After``), so the same request can be sent again.
+    ``retry_after``: seconds the API asked the caller to wait, if it said.
+    """
 
     def __init__(
         self,
@@ -39,6 +46,8 @@ class ProphetXAPIError(RuntimeError):
         details: Any = None,
         raw_payload: Any = None,
         outcome_unknown: bool = False,
+        retryable: bool = False,
+        retry_after: float | None = None,
     ) -> None:
         super().__init__(message)
         self.status = status
@@ -46,6 +55,8 @@ class ProphetXAPIError(RuntimeError):
         self.details = sanitize(details)
         self.raw_payload = sanitize(raw_payload)
         self.outcome_unknown = outcome_unknown
+        self.retryable = retryable
+        self.retry_after = retry_after
 
 
 class AuthenticationError(ProphetXAPIError):
