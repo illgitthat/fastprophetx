@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import email.utils
+import math
 import os
 import random
 import threading
 import time
+from bisect import bisect_left
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
+from decimal import Decimal
 from enum import StrEnum
-from typing import Any, Self
+from typing import Any, NamedTuple, Self
 
 import httpx
 import orjson
@@ -22,8 +25,7 @@ from .errors import (
     ResponseError,
     TransportError,
 )
-from .models import OrderIntent, OrderResult
-from .odds import validate_american_odds
+from .models import OrderIntent, OrderResult, PriceFormat
 from .protocol import canonicalize_subtype
 from .rate_limit import RateLimitPolicy, RequestScheduler
 
@@ -101,7 +103,8 @@ class ProphetXClient:
         self._refresh_at = 0.0
         self._closed = False
         self._auth_lock = threading.RLock()
-        self._price_ladder: frozenset[int] | None = None
+        self._ladder: _PriceLadder | None = None
+        self._ladder_read_at = float("-inf")
         self._clock = clock
         self._wall_clock = wall_clock
         self._sleep = sleep
@@ -327,25 +330,67 @@ class ProphetXClient:
             result[str(event_id)] = markets
         return result
 
-    def get_price_ladder(self, *, refresh: bool = False) -> list[int]:
+    def get_price_ladder(self, *, refresh: bool = False) -> list[int] | list[float]:
+        """Return the valid order prices in ascending order, as the API sends
+        them: American odds (``int``) or probabilities (``float``).
+
+        The ladder and its format are fetched once and cached; pass
+        ``refresh=True`` to read them again.
+        """
+
+        return list(self._price_ladder_state(refresh=refresh).prices)
+
+    @property
+    def price_format(self) -> PriceFormat | None:
+        """The price format of the cached ladder, or None before the ladder
+        has been fetched (``warmup``, ``get_price_ladder``, a submit)."""
+
+        ladder = self._ladder
+        return ladder.format if ladder is not None else None
+
+    def get_price_format(self, *, refresh: bool = False) -> PriceFormat:
+        """Return the API's price format, fetching the ladder if needed."""
+
+        return self._price_ladder_state(refresh=refresh).format
+
+    # Preflight keeps prices off the cached ladder away from the API, so an
+    # ``invalid_price`` answer means the ladder changed (the API moved from
+    # American odds to probabilities). Submits drop the cache on it and the
+    # next call reads the ladder again.
+
+    def _price_ladder_state(self, *, refresh: bool = False) -> _PriceLadder:
+        ladder = self._ladder
+        if ladder is not None and not refresh:
+            return ladder
         with self._auth_lock:
-            if self._price_ladder is not None and not refresh:
-                return sorted(self._price_ladder)
+            if self._ladder is not None and not refresh:
+                return self._ladder
             payload = self._request("GET", "v4/mm/get_price_ladder")
-            data = payload.get("data")
-            if (
-                not isinstance(data, list)
-                or not data
-                or not all(
-                    isinstance(price, int) and not isinstance(price, bool)
-                    for price in data
-                )
-            ):
-                raise ResponseError("price-ladder response contained invalid prices")
-            for price in data:
-                validate_american_odds(price)
-            self._price_ladder = frozenset(data)
-            return sorted(data)
+            self._ladder = _parse_price_ladder(payload.get("data"))
+            self._ladder_read_at = time.monotonic()
+            return self._ladder
+
+    def _submit_ladder(self, intents: Iterable[OrderIntent]) -> _PriceLadder:
+        """The ladder for a submit. A price in the other format than the cached
+        ladder's is how a long-running client first sees that the API changed
+        format, so the ladder is read again before the price is judged, at
+        most once a minute."""
+
+        ladder = self._price_ladder_state()
+        if time.monotonic() - self._ladder_read_at < _LADDER_RECHECK_SECONDS:
+            return ladder
+        for intent in intents:
+            price = intent.price
+            if isinstance(price, bool) or not isinstance(price, int | float | Decimal):
+                continue
+            sent = (
+                PriceFormat.AMERICAN
+                if isinstance(price, int)
+                else PriceFormat.PROBABILITY
+            )
+            if sent is not ladder.format:
+                return self._price_ladder_state(refresh=True)
+        return ladder
 
     def get_strikes(self, strike_ids: Iterable[str]) -> list[dict[str, Any]]:
         ids = _unique_strings(strike_ids, "strike IDs")
@@ -425,7 +470,7 @@ class ProphetXClient:
         if len(external_ids) != len(set(external_ids)):
             raise ValueError("order external_id values must be unique")
         try:
-            ladder = frozenset(self.get_price_ladder())
+            ladder = self._submit_ladder(intents)
             payloads = [_order_payload(intent, ladder) for intent in intents]
             self._ensure_access_token()
         except ProphetXAPIError as exc:
@@ -444,6 +489,8 @@ class ProphetXClient:
             payload, "v4/mm/submit_multiple_orders", outcome_unknown=True
         )
         results = _parse_order_results(data, intents, payload)
+        if any(result.error_code == "invalid_price" for result in results.values()):
+            self._ladder = None
         for intent in intents:
             results.setdefault(
                 intent.external_id,
@@ -460,7 +507,7 @@ class ProphetXClient:
 
     def submit_order(self, intent: OrderIntent) -> OrderResult:
         try:
-            ladder = frozenset(self.get_price_ladder())
+            ladder = self._submit_ladder((intent,))
             order = _order_payload(intent, ladder)
             self._ensure_access_token()
         except ProphetXAPIError as exc:
@@ -468,13 +515,18 @@ class ProphetXClient:
         except (TypeError, ValueError) as exc:
             raise PreSubmitError(str(exc)) from exc
 
-        payload = self._request(
-            "POST",
-            "v4/mm/submit_order",
-            json=order,
-            ensure_access_token=False,
-            mutation=True,
-        )
+        try:
+            payload = self._request(
+                "POST",
+                "v4/mm/submit_order",
+                json=order,
+                ensure_access_token=False,
+                mutation=True,
+            )
+        except ProphetXAPIError as exc:
+            if exc.code == "invalid_price":
+                self._ladder = None
+            raise
         data = _require_dict_data(
             payload,
             "v4/mm/submit_order",
@@ -494,13 +546,7 @@ class ProphetXClient:
                 payload,
                 "conflicting or incomplete accepted order",
             )
-        return OrderResult(
-            external_id=intent.external_id,
-            outcome="accepted",
-            status=str(accepted.get("status") or "submitted"),
-            payload=accepted,
-            order_id=order_id,
-        )
+        return _accepted_result(intent.external_id, accepted, order_id)
 
     def get_order(self, order_id: str) -> dict[str, Any]:
         if not isinstance(order_id, str) or not order_id.strip():
@@ -938,7 +984,18 @@ class ProphetXClient:
                     idempotent=idempotent,
                     **kwargs,
                 )
-            if response.status_code == 429:
+            # A 503 with Retry-After means the API did nothing and the same
+            # request can be sent again; any other 5xx gives no verdict. The
+            # API documents that only where prices are probabilities, so on a
+            # write under American odds it still counts as outcome unknown.
+            not_done = response.status_code == 503 and bool(
+                response.headers.get("Retry-After")
+            )
+            ladder = self._ladder
+            write_done_unknown = not_done and not (
+                ladder is not None and ladder.format is PriceFormat.PROBABILITY
+            )
+            if response.status_code == 429 or not_done:
                 delay = _retry_delay(
                     response,
                     payload,
@@ -947,9 +1004,15 @@ class ProphetXClient:
                     random_source=self._random,
                     policy=self.scheduler.policy,
                 )
-                self.scheduler.cooldown(path, delay, global_=True)
+                if response.status_code == 429:
+                    self.scheduler.cooldown(path, delay, global_=True)
+                elif not mutation:
+                    self.scheduler.cooldown(path, delay)
+                # Only a 429 is retried here: a 503 is raised at once, marked
+                # retryable, so a caller on a deadline decides whether to wait.
                 if (
-                    idempotent
+                    response.status_code == 429
+                    and idempotent
                     and not mutation
                     and retries < self.scheduler.policy.max_429_retries
                 ):
@@ -969,7 +1032,10 @@ class ProphetXClient:
                     details=details,
                     raw_payload=payload,
                     outcome_unknown=mutation
+                    and (not not_done or write_done_unknown)
                     and (response.status_code == 408 or response.status_code >= 500),
+                    retryable=response.status_code == 429 or not_done,
+                    retry_after=_retry_after_seconds(response, self._wall_clock),
                 )
             if not isinstance(payload, dict):
                 raise ResponseError(
@@ -1190,14 +1256,75 @@ def _require_dict_list(
     return values
 
 
-def _order_payload(intent: OrderIntent, ladder: frozenset[int]) -> dict[str, Any]:
+_LADDER_RECHECK_SECONDS = 60.0
+
+
+class _PriceLadder(NamedTuple):
+    format: PriceFormat
+    prices: tuple[int, ...] | tuple[float, ...]
+    # Probabilities are compared as decimals so 0.37 matches the rung exactly.
+    rungs: frozenset[int] | frozenset[Decimal]
+
+
+def _parse_price_ladder(data: Any) -> _PriceLadder:
+    if isinstance(data, list) and data:
+        if all(
+            type(price) is int and (price <= -100 or price >= 100) for price in data
+        ):
+            prices = tuple(sorted(data))
+            return _PriceLadder(PriceFormat.AMERICAN, prices, frozenset(prices))
+        if all(type(price) is float and 0.0 < price < 1.0 for price in data):
+            prices = tuple(sorted(data))
+            return _PriceLadder(
+                PriceFormat.PROBABILITY,
+                prices,
+                frozenset(Decimal(repr(price)) for price in prices),
+            )
+    raise ResponseError("price-ladder response contained invalid prices")
+
+
+def _ladder_price(price: Any, ladder: _PriceLadder) -> int | float:
+    """Return ``price`` as the API takes it, or raise if it is not a rung of
+    the ladder in the ladder's own format."""
+
+    if isinstance(price, bool) or not isinstance(price, int | float | Decimal):
+        raise TypeError(
+            "price must be an int (American odds) or a Decimal (probability)"
+        )
+    if isinstance(price, int):
+        if ladder.format is not PriceFormat.AMERICAN:
+            raise ValueError(
+                f"price {price} is American odds, but the API's price ladder is "
+                "in probabilities: send a Decimal strictly between 0 and 1"
+            )
+        rung: int | Decimal = price
+    else:
+        if ladder.format is not PriceFormat.PROBABILITY:
+            raise ValueError(
+                f"price {price} is a probability, but the API's price ladder is "
+                "in American odds: send an int"
+            )
+        if not math.isfinite(price):
+            raise ValueError("price must be finite")
+        rung = Decimal(repr(price)) if isinstance(price, float) else price
+    if rung in ladder.rungs:
+        return price if isinstance(price, int) else float(rung)
+    prices = ladder.prices
+    index = bisect_left(prices, rung)
+    neighbours = " and ".join(
+        str(item) for item in prices[max(index - 1, 0) : index + 1]
+    )
+    raise ValueError(
+        f"price {price} is not on the price ladder; the nearest rungs are {neighbours}"
+    )
+
+
+def _order_payload(intent: OrderIntent, ladder: _PriceLadder) -> dict[str, Any]:
     if not isinstance(intent.external_id, str) or not intent.external_id.strip():
         raise ValueError("external_id cannot be empty")
     if not isinstance(intent.strike_id, str) or not intent.strike_id.strip():
         raise ValueError("strike_id cannot be empty")
-    validate_american_odds(intent.price)
-    if intent.price not in ladder:
-        raise ValueError("price is not present in the ProphetX price ladder")
+    price = _ladder_price(intent.price, ladder)
     if isinstance(intent.quantity, bool) or not isinstance(
         intent.quantity, int | float
     ):
@@ -1217,7 +1344,7 @@ def _order_payload(intent: OrderIntent, ladder: frozenset[int]) -> dict[str, Any
     payload = {
         "external_id": intent.external_id,
         "strike_id": intent.strike_id,
-        "price": intent.price,
+        "price": price,
         "quantity": round(float(intent.quantity), 2),
     }
     if intent.order_strategy is not None:
@@ -1278,13 +1405,7 @@ def _parse_order_results(
                 payload,
                 "conflicting or incomplete accepted order",
             )
-        results[external_id] = OrderResult(
-            external_id=external_id,
-            outcome="accepted",
-            status=str(item.get("status") or "submitted"),
-            payload=item,
-            order_id=order_id,
-        )
+        results[external_id] = _accepted_result(external_id, item, order_id)
 
     for item in failed:
         if not isinstance(item, dict):
@@ -1330,6 +1451,36 @@ def _parse_order_results(
     return results
 
 
+def _accepted_result(
+    external_id: str,
+    order: dict[str, Any],
+    order_id: str,
+) -> OrderResult:
+    matching_status = order.get("matching_status")
+    return OrderResult(
+        external_id=external_id,
+        outcome="accepted",
+        status=str(order.get("status") or "submitted"),
+        payload=order,
+        order_id=order_id,
+        price=_number_or_none(order.get("price")),
+        filled_quantity=_float_or_none(order.get("filled_quantity")),
+        open_quantity=_float_or_none(order.get("open_quantity")),
+        matching_status=matching_status if isinstance(matching_status, str) else None,
+    )
+
+
+def _number_or_none(value: Any) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return value
+
+
+def _float_or_none(value: Any) -> float | None:
+    number = _number_or_none(value)
+    return None if number is None else float(number)
+
+
 def _uncertain_order_response(
     payload: dict[str, Any],
     detail: str,
@@ -1362,6 +1513,22 @@ def _registration_timeout(timeout: httpx.Timeout) -> httpx.Timeout:
     )
 
 
+def _retry_after_seconds(response: httpx.Response, wall_clock: Any) -> float | None:
+    header = response.headers.get("Retry-After")
+    if not header:
+        return None
+    try:
+        return max(0.0, float(header))
+    except ValueError:
+        try:
+            parsed = email.utils.parsedate_to_datetime(header)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            return max(0.0, parsed.timestamp() - wall_clock())
+        except TypeError, ValueError, OverflowError:
+            return None
+
+
 def _retry_delay(
     response: httpx.Response,
     payload: Any,
@@ -1371,18 +1538,9 @@ def _retry_delay(
     random_source: Any,
     policy: RateLimitPolicy,
 ) -> float:
-    header = response.headers.get("Retry-After")
-    if header:
-        try:
-            return max(0.0, float(header))
-        except ValueError:
-            try:
-                parsed = email.utils.parsedate_to_datetime(header)
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=UTC)
-                return max(0.0, parsed.timestamp() - wall_clock())
-            except TypeError, ValueError, OverflowError:
-                pass
+    retry_after = _retry_after_seconds(response, wall_clock)
+    if retry_after is not None:
+        return retry_after
     timestamp = _find_reset_timestamp(payload)
     if timestamp is not None:
         return max(0.0, timestamp - wall_clock())

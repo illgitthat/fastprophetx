@@ -25,7 +25,8 @@ documentation for endpoint fields, order states, and exchange rules:
 - Sequence-aware market depth with reconnect invalidation
 - Focused order submission, reconciliation, fill-detail, and cancellation calls
 - Typed errors and small order and market value objects
-- American-odds conversion helpers
+- Prices as American odds or as probabilities, whichever the API serves, with
+  conversion helpers
 
 ProphetX response payloads remain ordinary dictionaries. The package does not
 duplicate the complete ProphetX schema as Python models.
@@ -65,12 +66,53 @@ with ProphetXClient.from_env(Environment.SANDBOX) as client:
 Use `ProphetXClient.from_credentials()` when credentials come from a secret
 manager instead of environment variables.
 
+## Prices
+
+ProphetX is moving from American odds to probabilities (the dollars a contract
+paying $1 costs); see its
+[Core 2.0 migration guide](https://docs.prophetx.co/v3.0/docs/core-2-0-migration-guide).
+The client works with either and learns which one the API serves from the
+price ladder:
+
+```python
+from fastprophetx import PriceFormat
+
+client.get_price_format()  # PriceFormat.AMERICAN or PriceFormat.PROBABILITY
+client.get_price_ladder()  # [-99900, ..., 99900] or [0.001, ..., 0.999]
+```
+
+The ladder and its format are cached on the client; `client.price_format`
+reads the cached format (None before the first fetch) and
+`get_price_ladder(refresh=True)` fetches again. A client that was running
+when the API changed format picks up the new one by itself: a submit whose
+price is in the other format than the cached ladder reads the ladder again
+first (at most once a minute), and a submit the API answers with
+`invalid_price` drops the cached ladder. Market
+data needs no ladder: each level's format is read from its price.
+
+| | American odds | Probability |
+|---|---|---|
+| `OrderIntent.price` | `int` (`-110`) | `decimal.Decimal` (`Decimal("0.525")`) |
+| `DepthLevel.price`, raw `price` fields | `int` | `float` |
+| Better price for a taker | higher | lower |
+
+Levels are ordered best price for a taker first in both formats, and
+`DepthLevel.probability` gives a level's price as a probability in both.
+`implied_probability`, `decimal_odds`, `american_odds`, `stake_to_profit` and
+`profit_to_stake` accept a price in either format;
+`probability_from_decimal_odds` and `american_from_decimal_odds` convert from
+decimal odds.
+
 ## Live market state
 
 `MarketStore` combines authoritative REST structure with WebSocket depth.
-`ProphetXWebSocket` invalidates affected books after disconnects and
-subscription changes. Reconcile through `MarketStore` before treating them as
-current again.
+The feed sends no snapshot on subscribe and replays nothing, so
+`ProphetXWebSocket` marks every subscribed book invalid when a connection
+drops, when subscriptions change, and again when the subscriptions of a new
+connection are live. The next `MarketStore.markets()` or `refresh()` then
+resyncs from the REST snapshot and applies the feed messages received since
+the request on top. Message order is judged by `sequence_number` within one
+market line only.
 
 `MarketStore.markets()` reuses each event's materialized markets until its
 books or structure change, so repeated reads are cheap. Each call returns new
@@ -133,6 +175,18 @@ the order payload and lifecycle fields.
 
 Every order needs a unique external ID. A successful submission response means
 that ProphetX accepted the request; it does not prove that the order filled.
+When the response reports the fill, `OrderResult` carries it in
+`filled_quantity`, `open_quantity`, `matching_status` and `price` (None when
+the response does not). Two things seen in the API's sandbox with probability
+prices: `get_order` can answer 404 for a few seconds after an order is
+accepted, and sending an external ID again returns the order already placed
+as it was first accepted, without its fills.
+
+The price must be a rung of the price ladder in the ladder's format: an `int`
+for American odds, a `Decimal` for a probability. A `float` probability is
+read at its shortest decimal form, so `0.37` is accepted and `0.1 + 0.2` is
+not. A price in the other format or off the ladder raises `PreSubmitError`
+before anything is sent.
 
 ```python
 from fastprophetx import OrderIntent
@@ -148,9 +202,16 @@ result = client.submit_order(
 )
 ```
 
-Mutating requests are never automatically retried after an ambiguous transport
-or server failure. Check `ProphetXAPIError.outcome_unknown` and reconcile with
-the original external ID before submitting a replacement:
+Mutating requests are never automatically retried. An error on one says what
+is known:
+
+| `ProphetXAPIError` | Meaning |
+|---|---|
+| `outcome_unknown` | No verdict (a transport failure, HTTP 408 or 5xx): the order may exist. Reconcile, or send it again with the same external ID |
+| `retryable` | HTTP 429, or 503 with `Retry-After`: the same request can be sent again, after `retry_after` seconds if set. The API documents such a 503 as "nothing was done" where prices are probabilities; on a write under American odds it is also `outcome_unknown` |
+| neither | The request was refused |
+
+Reconcile with the original external ID before submitting a replacement:
 
 ```python
 order = client.find_order_by_external_id(
@@ -168,9 +229,12 @@ request and response contracts.
 
 - Environments and base URLs are explicit.
 - Access tokens refresh before expiry and once after an authenticated 401.
-- Eligible read-only requests use bounded retries and server-directed cooldowns.
+- Eligible read-only requests use bounded retries on HTTP 429 and
+  server-directed cooldowns (HTTP 429, and 503 with `Retry-After`); a 503 is
+  raised at once, marked `retryable`.
 - Mutations return uncertainty errors instead of success-shaped fallbacks.
-- WebSocket reconnects invalidate affected market books.
+- WebSocket reconnects invalidate affected market books until they are
+  resynced from REST.
 - Callbacks include local monotonic receipt time and connection generation.
 - `client.scheduler.diagnostics()` reports local waits and cooldowns.
 

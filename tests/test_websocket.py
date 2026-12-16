@@ -8,7 +8,7 @@ from typing import Any
 import orjson
 import pytest
 
-from fastprophetx import MarketCache, ProphetXWebSocket
+from fastprophetx import MarketCache, MarketStore, ProphetXWebSocket
 
 
 def _frame(event: str, data: Any, channel: str | None = None) -> str:
@@ -192,14 +192,16 @@ def test_multi_event_single_socket_and_double_json_base64_update() -> None:
     stream = ProphetXWebSocket(client, cache=cache, on_update=on_update)
     socket.on_last_recv = stream._stop.set
     generation = stream.set_subscriptions((1, 2), ((1, "touchdown"),))
-    request = cache.begin_reconcile((1, 2))
-    for event_id in (1, 2):
-        cache.apply_authoritative_snapshot(
-            event_id,
-            {"markets": []},
-            request=request,
-        )
     stream._establish(socket, (1, 2), ((1, "touchdown"),), generation)
+
+    # Books need a REST resync once the subscriptions are live.
+    assert not cache.books_valid((1, 2))
+    request = cache.begin_reconcile((1, 2))
+    level = {"strike_id": "s", "outcome_id": 8, "price": 120, "quantity": 3}
+    cache.apply_authoritative_snapshot(
+        1, {"markets": [{"id": 10, "selections": [[level]]}]}, request=request
+    )
+    cache.apply_authoritative_snapshot(2, {"markets": []}, request=request)
 
     assert client.calls == [("1.2", (1, 2), ((1, "touchdown"),))]
     subscriptions = [
@@ -1280,6 +1282,135 @@ def test_reconnect_backoff_caps_and_resets_after_ready_session() -> None:
     assert calls == 1102
     assert max(stop.waits) <= 8.0
     assert stop.waits[-1] == 0.25
+
+
+def test_store_resyncs_from_rest_after_every_connect_then_applies_the_feed() -> None:
+    # The feed sends no snapshot on subscribe: a book read before the
+    # subscription was live is refetched once it is, and later messages are
+    # applied on top of that snapshot.
+    channel_name = "private-broadcast-event=7"
+    event_channel = {
+        "channel_name": channel_name,
+        "auth": "auth-7",
+        "binding_events": [
+            {"name": "market_selections"},
+            {"name": "v2.market_selections"},
+        ],
+        "scope": {"event_id": 7},
+    }
+
+    def market(prices: list[float]) -> dict[str, Any]:
+        return {
+            "id": 11,
+            "name": "Moneyline",
+            "selections": [
+                [
+                    {
+                        "strike_id": "home",
+                        "outcome_id": 4,
+                        "name": "Home",
+                        "price": price,
+                        "quantity": 5,
+                        "value": 5,
+                    }
+                    for price in prices
+                ]
+            ],
+        }
+
+    def feed_frame(prices: list[float], sequence: int) -> str:
+        message = {
+            "sport_event_id": 7,
+            "market_id": 11,
+            "info": {**market(prices), "sequence_number": sequence},
+        }
+        return _frame(
+            "v2.market_selections",
+            orjson.dumps(
+                {
+                    "change_type": "market_selections",
+                    "op": "u",
+                    "payload": base64.b64encode(orjson.dumps(message)).decode(),
+                }
+            ).decode(),
+            channel_name,
+        )
+
+    class Client(FakeClient):
+        rest: list[float]
+        fetches = 0
+
+        def get_multiple_markets(self, event_ids: Any) -> dict[str, Any]:
+            self.fetches += 1
+            return {str(event_id): [market(self.rest)] for event_id in event_ids}
+
+    client = Client(
+        {
+            "success": True,
+            "status": "CONNECTED",
+            "authorized_channel": [event_channel],
+            "channel_count": 1,
+            "channel_limit": 100,
+            "rejected": [],
+        }
+    )
+    store = MarketStore(client)
+    stream = ProphetXWebSocket(client, cache=store.cache)
+    generation = stream.set_subscriptions((7,))
+
+    def prices() -> list[float]:
+        [home] = store.markets((7,), websocket_ready=stream.ready)[7][0]["selections"]
+        return [level["price"] for level in home]
+
+    def connect() -> None:
+        socket = FakeSocket(
+            [
+                _frame(
+                    "pusher:connection_established",
+                    orjson.dumps({"socket_id": "1.2"}).decode(),
+                ),
+                _frame(
+                    "pusher_internal:subscription_succeeded",
+                    {},
+                    channel_name,
+                ),
+            ]
+        )
+        socket.on_last_recv = stream._stop.set
+        stream._stop.clear()
+        stream._establish(socket, (7,), (), generation)
+        stream._stop.clear()
+        stream._ready.set()  # the session is still up
+
+    def feed(new_prices: list[float], sequence: int) -> None:
+        stream._handle_update(
+            _decode(feed_frame(new_prices, sequence)),
+            {"market_selections", "v2.market_selections"},
+            {channel_name: (7, None)},
+            generation,
+        )
+
+    for connection in range(2):  # the first connect and a reconnect
+        # Read while the socket is down: one REST fetch, then served from it.
+        client.rest = [0.5]
+        stream._ready.clear()
+        store.invalidate_events((7,))  # as the worker does when a socket drops
+        fetches = client.fetches
+        assert prices() == [0.5]
+        assert client.fetches == fetches + 1
+
+        # The book changes before the subscription is live; no message says so.
+        client.rest = [0.52, 0.54]
+        connect()
+        assert not stream.books_ready((7,))
+        assert prices() == [0.52, 0.54]
+        assert client.fetches == fetches + 2
+        assert stream.books_ready((7,))
+
+        # From here the feed keeps the book current without another fetch.
+        feed([0.51, 0.52], sequence=1_000 + connection)
+        assert prices() == [0.51, 0.52]
+        assert client.fetches == fetches + 2
 
 
 def _decode(value: str) -> dict[str, Any]:
