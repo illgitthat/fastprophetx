@@ -949,7 +949,7 @@ def test_order_error_says_whether_the_order_may_exist_and_is_not_retried(
     assert submissions == 1
 
 
-def test_read_is_retried_after_a_503_that_says_nothing_was_done(
+def test_read_answered_503_is_raised_as_retryable_without_waiting(
     make_client: Any,
 ) -> None:
     responses = [
@@ -980,9 +980,13 @@ def test_read_is_retried_after_a_503_that_says_nothing_was_done(
             sleep=sleep,
         ),
     )
+    # Raised at once, so a caller on a deadline decides whether to wait.
+    with pytest.raises(ProphetXAPIError) as caught:
+        client.get_markets(1)
+    assert (caught.value.retryable, caught.value.retry_after) == (True, 1.0)
+    assert sum(sleeps) < 0.01
     assert client.get_markets(1) == [{"id": 11}]
     assert responses == []
-    assert sum(sleeps) == pytest.approx(1.0)  # waited as Retry-After asked
 
     # A 503 without Retry-After is an ordinary failure, not retried.
     responses.append(httpx.Response(503, json={"error": "unavailable"}))
@@ -1044,3 +1048,65 @@ def test_ladder_is_read_again_after_the_api_changes_price_format(
     assert submit("c", Decimal("0.5")).outcome == "accepted"
     assert client.price_format is PriceFormat.PROBABILITY
     assert sent == [-110, 0.5]
+
+
+def test_write_answered_503_under_american_odds_may_still_have_been_placed(
+    make_client: Any,
+) -> None:
+    # "Nothing was done" is documented only where prices are probabilities.
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/auth/login"):
+            return httpx.Response(200, json=_login(), request=request)
+        if request.url.path.endswith("/get_price_ladder"):
+            return httpx.Response(200, json={"data": _AMERICAN_LADDER}, request=request)
+        return httpx.Response(
+            503, json={"error": "e"}, headers={"Retry-After": "1"}, request=request
+        )
+
+    client = make_client(handler)
+    with pytest.raises(ProphetXAPIError) as caught:
+        client.submit_order(OrderIntent("x", "strike", -110, 1))
+    assert (caught.value.outcome_unknown, caught.value.retryable) == (True, True)
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_price_in_the_other_format_makes_the_client_read_the_ladder_again(
+    make_client: Any, batch: bool
+) -> None:
+    # A client that cached the ladder before the API changed format: market
+    # data now quotes probabilities, so that is what the caller sends.
+    ladders = [_AMERICAN_LADDER, _PROBABILITY_LADDER]
+    sent: list[Any] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/auth/login"):
+            return httpx.Response(200, json=_login(), request=request)
+        if request.url.path.endswith("/get_price_ladder"):
+            return httpx.Response(200, json={"data": ladders.pop(0)}, request=request)
+        body = json.loads(request.content)
+        orders = body["data"] if batch else [body]
+        sent.extend(order["price"] for order in orders)
+        accepted = {"external_id": orders[0]["external_id"], "order_id": "o-1"}
+        data = (
+            {"succeed_orders": [accepted], "failed_orders": []}
+            if batch
+            else {"success": True, "order": accepted}
+        )
+        return httpx.Response(200, json={"data": data}, request=request)
+
+    client = make_client(handler)
+    assert client.get_price_format() is PriceFormat.AMERICAN
+    client._ladder_read_at -= 3600  # cached an hour ago
+    intent = OrderIntent("a", "strike", Decimal("0.5"), 1)
+    result = (
+        client.submit_multiple_orders([intent])["a"]
+        if batch
+        else client.submit_order(intent)
+    )
+    assert result.outcome == "accepted"
+    assert client.price_format is PriceFormat.PROBABILITY
+    assert sent == [0.5]
+    # The ladder was read once more, not on every order.
+    with pytest.raises(PreSubmitError, match="American odds, but"):
+        client.submit_order(OrderIntent("b", "strike", -110, 1))
+    assert ladders == [] and sent == [0.5]

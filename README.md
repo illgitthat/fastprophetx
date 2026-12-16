@@ -83,9 +83,11 @@ client.get_price_ladder()  # [-99900, ..., 99900] or [0.001, ..., 0.999]
 
 The ladder and its format are cached on the client; `client.price_format`
 reads the cached format (None before the first fetch) and
-`get_price_ladder(refresh=True)` fetches again. A submit that the API answers
-with `invalid_price` drops the cached ladder, so a client that was running
-when the API changed format picks up the new one on its next order. Market
+`get_price_ladder(refresh=True)` fetches again. A client that was running
+when the API changed format picks up the new one by itself: a submit whose
+price is in the other format than the cached ladder reads the ladder again
+first (at most once a minute), and a submit the API answers with
+`invalid_price` drops the cached ladder. Market
 data needs no ladder: each level's format is read from its price.
 
 | | American odds | Probability |
@@ -206,7 +208,7 @@ is known:
 | `ProphetXAPIError` | Meaning |
 |---|---|
 | `outcome_unknown` | No verdict (a transport failure, HTTP 408 or 5xx): the order may exist. Reconcile, or send it again with the same external ID |
-| `retryable` | The API did nothing (HTTP 429, or 503 with `Retry-After`): the same request can be sent again, after `retry_after` seconds if set |
+| `retryable` | HTTP 429, or 503 with `Retry-After`: the same request can be sent again, after `retry_after` seconds if set. The API documents such a 503 as "nothing was done" where prices are probabilities; on a write under American odds it is also `outcome_unknown` |
 | neither | The request was refused |
 
 Reconcile with the original external ID before submitting a replacement:
@@ -227,8 +229,9 @@ request and response contracts.
 
 - Environments and base URLs are explicit.
 - Access tokens refresh before expiry and once after an authenticated 401.
-- Eligible read-only requests use bounded retries and server-directed cooldowns
-  (HTTP 429, and 503 with `Retry-After`).
+- Eligible read-only requests use bounded retries on HTTP 429 and
+  server-directed cooldowns (HTTP 429, and 503 with `Retry-After`); a 503 is
+  raised at once, marked `retryable`.
 - Mutations return uncertainty errors instead of success-shaped fallbacks.
 - WebSocket reconnects invalidate affected market books until they are
   resynced from REST.

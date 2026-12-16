@@ -104,6 +104,7 @@ class ProphetXClient:
         self._closed = False
         self._auth_lock = threading.RLock()
         self._ladder: _PriceLadder | None = None
+        self._ladder_read_at = float("-inf")
         self._clock = clock
         self._wall_clock = wall_clock
         self._sleep = sleep
@@ -366,7 +367,30 @@ class ProphetXClient:
                 return self._ladder
             payload = self._request("GET", "v4/mm/get_price_ladder")
             self._ladder = _parse_price_ladder(payload.get("data"))
+            self._ladder_read_at = time.monotonic()
             return self._ladder
+
+    def _submit_ladder(self, intents: Iterable[OrderIntent]) -> _PriceLadder:
+        """The ladder for a submit. A price in the other format than the cached
+        ladder's is how a long-running client first sees that the API changed
+        format, so the ladder is read again before the price is judged, at
+        most once a minute."""
+
+        ladder = self._price_ladder_state()
+        if time.monotonic() - self._ladder_read_at < _LADDER_RECHECK_SECONDS:
+            return ladder
+        for intent in intents:
+            price = intent.price
+            if isinstance(price, bool) or not isinstance(price, int | float | Decimal):
+                continue
+            sent = (
+                PriceFormat.AMERICAN
+                if isinstance(price, int)
+                else PriceFormat.PROBABILITY
+            )
+            if sent is not ladder.format:
+                return self._price_ladder_state(refresh=True)
+        return ladder
 
     def get_strikes(self, strike_ids: Iterable[str]) -> list[dict[str, Any]]:
         ids = _unique_strings(strike_ids, "strike IDs")
@@ -446,7 +470,7 @@ class ProphetXClient:
         if len(external_ids) != len(set(external_ids)):
             raise ValueError("order external_id values must be unique")
         try:
-            ladder = self._price_ladder_state()
+            ladder = self._submit_ladder(intents)
             payloads = [_order_payload(intent, ladder) for intent in intents]
             self._ensure_access_token()
         except ProphetXAPIError as exc:
@@ -483,7 +507,7 @@ class ProphetXClient:
 
     def submit_order(self, intent: OrderIntent) -> OrderResult:
         try:
-            ladder = self._price_ladder_state()
+            ladder = self._submit_ladder((intent,))
             order = _order_payload(intent, ladder)
             self._ensure_access_token()
         except ProphetXAPIError as exc:
@@ -961,9 +985,15 @@ class ProphetXClient:
                     **kwargs,
                 )
             # A 503 with Retry-After means the API did nothing and the same
-            # request can be sent again; any other 5xx gives no verdict.
+            # request can be sent again; any other 5xx gives no verdict. The
+            # API documents that only where prices are probabilities, so on a
+            # write under American odds it still counts as outcome unknown.
             not_done = response.status_code == 503 and bool(
                 response.headers.get("Retry-After")
+            )
+            ladder = self._ladder
+            write_done_unknown = not_done and not (
+                ladder is not None and ladder.format is PriceFormat.PROBABILITY
             )
             if response.status_code == 429 or not_done:
                 delay = _retry_delay(
@@ -978,8 +1008,11 @@ class ProphetXClient:
                     self.scheduler.cooldown(path, delay, global_=True)
                 elif not mutation:
                     self.scheduler.cooldown(path, delay)
+                # Only a 429 is retried here: a 503 is raised at once, marked
+                # retryable, so a caller on a deadline decides whether to wait.
                 if (
-                    idempotent
+                    response.status_code == 429
+                    and idempotent
                     and not mutation
                     and retries < self.scheduler.policy.max_429_retries
                 ):
@@ -999,7 +1032,7 @@ class ProphetXClient:
                     details=details,
                     raw_payload=payload,
                     outcome_unknown=mutation
-                    and not not_done
+                    and (not not_done or write_done_unknown)
                     and (response.status_code == 408 or response.status_code >= 500),
                     retryable=response.status_code == 429 or not_done,
                     retry_after=_retry_after_seconds(response, self._wall_clock),
@@ -1221,6 +1254,9 @@ def _require_dict_list(
     ):
         raise ResponseError(f"{endpoint} response contained invalid {key}")
     return values
+
+
+_LADDER_RECHECK_SECONDS = 60.0
 
 
 class _PriceLadder(NamedTuple):
