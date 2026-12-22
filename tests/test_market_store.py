@@ -396,6 +396,45 @@ def test_cached_reads_match_fresh_materialization(seed: int) -> None:
             first = store.markets(ids)
             repeated = store.markets(ids)
             store._materialized.clear()
+            store._market_parts.clear()
             assert store.markets(ids) == first == repeated
             reads.append((first, copy.deepcopy(first)))
     assert all(read == snapshot for read, snapshot in reads)
+
+
+def test_update_to_one_strike_reuses_the_others() -> None:
+    def strike(line: int, price: int) -> dict[str, Any]:
+        return {
+            "strike": line,
+            "selections": [
+                [
+                    {
+                        "strike_id": f"s{line}",
+                        "outcome_id": 1,
+                        "price": price,
+                        "quantity": 5,
+                    }
+                ]
+            ],
+        }
+
+    class Client:
+        def get_multiple_markets(self, _ids: object) -> dict[str, list[dict[str, Any]]]:
+            strikes = [None, strike(1, -110), strike(2, 120)]
+            return {"1": [{"id": 10, "sub_type": "total", "market_strikes": strikes}]}
+
+    store = MarketStore(Client())
+    before = store.refresh([1])[1][0]
+    update = {
+        "market_id": 10,
+        "strike_id": "s1",
+        "outcome_id": 1,
+        "price": 100,
+        "quantity": 5,
+    }
+    store.cache.apply_update(1, {"market_selections": [update]})
+    after = store.markets([1])[1][0]
+    assert [len(s["selections"][0]) for s in after["market_strikes"]] == [2, 1]
+    assert after["market_strikes"][0] is not before["market_strikes"][0]
+    assert after["market_strikes"][1] is before["market_strikes"][1]
+    assert len(before["market_strikes"][0]["selections"][0]) == 1
