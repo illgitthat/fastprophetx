@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import operator
 import threading
 import time
 from collections.abc import Iterable, Sequence
@@ -100,8 +101,9 @@ class MarketStore:
                     self.client.get_multiple_markets(ids[start : start + 50])
                 )
             reconciled_at = self._monotonic()
-            with self._lock:
-                for event_id in ids:
+            for event_id in ids:
+                # One event at a time: readers of the others need not wait.
+                with self._lock:
                     event_key = str(event_id)
                     explicit = event_key in fetched
                     markets = fetched.get(event_key, [])
@@ -126,10 +128,13 @@ class MarketStore:
                     self._structures[event_id] = structure
                     self._reconciled_at[event_id] = reconciled_at
                     self._materialized.pop(event_id, None)
-                states = {
-                    event_id: self.cache.event_snapshot(event_id) for event_id in ids
-                }
-                return self._materialize_locked(ids, states)
+            result: dict[int, list[dict[str, Any]]] = {}
+            for event_id in ids:
+                with self._lock:
+                    result[event_id] = self._materialize_event_locked(
+                        self.cache.event_snapshot(event_id)
+                    )
+            return result
 
     def _current_if_fresh_locked(
         self,
@@ -171,16 +176,6 @@ class MarketStore:
     def invalidate_events(self, event_ids: Iterable[int]) -> None:
         self.cache.invalidate_events(event_ids)
 
-    def _materialize_locked(
-        self,
-        event_ids: Sequence[int],
-        states: dict[int, EventDepthSnapshot],
-    ) -> dict[int, list[dict[str, Any]]]:
-        return {
-            event_id: self._materialize_event_locked(states[event_id])
-            for event_id in event_ids
-        }
-
     def _materialize_event_locked(
         self,
         state: EventDepthSnapshot,
@@ -206,7 +201,7 @@ class MarketStore:
         state: EventDepthSnapshot,
         structure: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        """Rebuild only markets whose selections changed; reuse the others' dicts.
+        """Rebuild only strikes whose selections changed; reuse the others' dicts.
 
         A change to one market (a player prop) bumps the whole event's version;
         rebuilding every market of a large event on each change took most of a
@@ -217,25 +212,66 @@ class MarketStore:
         old_parts = (
             previous[1] if previous is not None and previous[0] is structure else []
         )
-        parts: list[_Part] = []
-        for index, market in enumerate(structure):
-            old = old_parts[index] if index < len(old_parts) else None
-            if old is not None:
-                current = _key_snapshots(state, old.keys)
-                if all(a is b for a, b in zip(current, old.snapshots, strict=True)):
-                    parts.append(old)
-                    continue
-            keys: list[MarketKey] = []
-            built = _materialize_market(state, market, keys=keys)
-            parts.append(_Part(tuple(keys), _key_snapshots(state, keys), built))
+        parts = [
+            _refresh_part(
+                state, market, old_parts[index] if index < len(old_parts) else None
+            )
+            for index, market in enumerate(structure)
+        ]
         self._market_parts[state.event_id] = (structure, parts)
         return [part.market for part in parts]
 
 
 class _Part(NamedTuple):
-    keys: tuple[MarketKey, ...]
+    keys: tuple[MarketKey, ...]  # its strikes' included
     snapshots: tuple[Any, ...]
+    strikes: list[_Part]
     market: dict[str, Any]
+
+
+def _refresh_part(
+    state: EventDepthSnapshot,
+    market: dict[str, Any],
+    old: _Part | None,
+    parent_market_id: str | int | None = None,
+) -> _Part:
+    if old is not None and all(
+        map(operator.is_, _key_snapshots(state, old.keys), old.snapshots, strict=True)
+    ):
+        return old
+    keys: list[MarketKey] = []
+    children = market.get("market_strikes")
+    if not isinstance(children, list):
+        built = _materialize_market(
+            state, market, parent_market_id=parent_market_id, keys=keys
+        )
+        return _Part(tuple(keys), _key_snapshots(state, keys), [], built)
+    built = _materialize_market(
+        state,
+        {**market, "market_strikes": None},
+        parent_market_id=parent_market_id,
+        keys=keys,
+    )
+    market_id = market.get("market_id")
+    if market_id is None:
+        market_id = (
+            parent_market_id if parent_market_id is not None else market.get("id")
+        )
+    old_strikes = old.strikes if old is not None else []
+    strikes = [
+        _refresh_part(
+            state,
+            child,
+            old_strikes[index] if index < len(old_strikes) else None,
+            market_id,
+        )
+        for index, child in enumerate(
+            child for child in children if isinstance(child, dict)
+        )
+    ]
+    built["market_strikes"] = [strike.market for strike in strikes]
+    keys.extend(key for strike in strikes for key in strike.keys)
+    return _Part(tuple(keys), _key_snapshots(state, keys), strikes, built)
 
 
 def _key_snapshots(
