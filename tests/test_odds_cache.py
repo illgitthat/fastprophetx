@@ -499,6 +499,45 @@ def test_authoritative_rest_repairs_old_state_but_preserves_newer_ws() -> None:
     assert cache.current_levels(key) == ()
 
 
+def test_replacing_one_selection_keeps_the_newer_changes_of_the_others() -> None:
+    now = [10.0]
+    cache = MarketCache(monotonic=lambda: now[0], wall_clock=lambda: now[0])
+
+    def level(outcome: int, price: int, quantity: int) -> dict[str, Any]:
+        return {
+            "market_id": 10,
+            "strike_id": "s",
+            "outcome_id": outcome,
+            "price": price,
+            "quantity": quantity,
+        }
+
+    def quantities(event_id: int, outcome: int) -> dict[int | float, float]:
+        levels = cache.current_levels((event_id, "10", "s", str(outcome)))
+        return {item.price: item.quantity for item in levels}
+
+    for event_id in (1, 2):
+        cache.apply_update(event_id, {"market_selections": [level(2, 120, 1)]})
+    now[0] = 20.0
+    request = cache.begin_reconcile([1])
+    now[0] = 30.0
+    # Newer than the request: a change to outcome 2 of both events, and two to
+    # outcome 3, the second of which replaces that selection at the same time.
+    for event_id in (1, 2):
+        cache.apply_update(event_id, {"market_selections": [level(2, 100, 7)]})
+    cache.apply_update(1, {"market_selections": [level(3, 130, 5)]})
+    cache.apply_update(1, {"id": 10, "selections": [[level(3, 140, 6)]]})
+    now[0] = 40.0
+    rest = [[level(2, 105, 4)], [level(3, 110, 4)]]
+    cache.apply_authoritative_snapshot(
+        1, {"markets": [{"id": 10, "selections": rest}]}, request=request
+    )
+
+    assert quantities(1, 2) == {105: 4, 100: 7}
+    assert quantities(1, 3) == {140: 6}
+    assert quantities(2, 2) == {120: 1, 100: 7}
+
+
 @pytest.mark.parametrize("omit_before_request", [False, True])
 def test_newer_replace_omission_survives_older_rest_response(
     omit_before_request: bool,

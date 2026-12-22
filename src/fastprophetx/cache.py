@@ -75,9 +75,11 @@ class MarketCache:
         self._snapshots_by_event: dict[int, dict[MarketKey, MarketSnapshot]] = {}
         self._known_by_event: dict[int, set[MarketKey]] = {}
         self._observed_at_by_key: dict[MarketKey, float] = {}
+        # By selection, so replacing one selection drops its changes without a
+        # scan of every selection's (the list grows between reconciles).
         self._level_changes: dict[
-            tuple[MarketKey, int | float],
-            tuple[float, DepthLevel | None],
+            MarketKey,
+            dict[int | float, tuple[float, DepthLevel | None]],
         ] = {}
         self._selection_resets: dict[MarketKey, float] = {}
         self._membership_removals: dict[MarketKey, float] = {}
@@ -244,9 +246,7 @@ class MarketCache:
                     self._forget_key_locked(key)
                     self._observed_at_by_key.pop(key, None)
                     self._membership_removals[key] = received_mono
-                    for change_key in tuple(self._level_changes):
-                        if change_key[0] == key:
-                            del self._level_changes[change_key]
+                    self._level_changes.pop(key, None)
                     changed_any = True
             for prepared in prepared_groups:
                 key = prepared.key
@@ -256,9 +256,7 @@ class MarketCache:
                 self._observed_at_by_key[key] = received_mono
                 if replace_levels:
                     self._selection_resets[key] = received_mono
-                    for change_key in tuple(self._level_changes):
-                        if change_key[0] == key:
-                            del self._level_changes[change_key]
+                    self._level_changes.pop(key, None)
                 old = self._snapshots.get(key)
                 depth = (
                     {}
@@ -269,13 +267,13 @@ class MarketCache:
                 )
                 for deletion_price in prepared.deletion_prices:
                     depth.pop(deletion_price, None)
-                    self._level_changes[(key, deletion_price)] = (
+                    self._level_changes.setdefault(key, {})[deletion_price] = (
                         received_mono,
                         None,
                     )
                 for level in prepared.normalized_levels:
                     depth[level.price] = level
-                    self._level_changes[(key, level.price)] = (
+                    self._level_changes.setdefault(key, {})[level.price] = (
                         received_mono,
                         level,
                     )
@@ -470,9 +468,12 @@ class MarketCache:
                 MarketKey,
                 list[tuple[float, int | float, DepthLevel | None]],
             ] = defaultdict(list)
-            for (key, price), (changed_at, level) in self._level_changes.items():
-                if key[0] == event_id and changed_at > request.started_at_monotonic:
-                    newer_changes_by_key[key].append((changed_at, price, level))
+            for key, changes in self._level_changes.items():
+                if key[0] != event_id:
+                    continue
+                for price, (changed_at, level) in changes.items():
+                    if changed_at > request.started_at_monotonic:
+                        newer_changes_by_key[key].append((changed_at, price, level))
             newer_change_keys = set(newer_changes_by_key)
             keys = (
                 self._event_keys_locked(event_id)
@@ -568,9 +569,9 @@ class MarketCache:
                     changed.append(snapshot)
                 self._store_snapshot_locked(key, snapshot)
 
-            for change_key in tuple(self._level_changes):
-                if change_key[0][0] == event_id:
-                    del self._level_changes[change_key]
+            for key in tuple(self._level_changes):
+                if key[0] == event_id:
+                    del self._level_changes[key]
             for key in tuple(self._membership_removals):
                 if key[0] == event_id:
                     del self._membership_removals[key]
@@ -601,9 +602,9 @@ class MarketCache:
                 self._observed_at_by_key.pop(key, None)
                 self._selection_resets.pop(key, None)
                 self._membership_removals.pop(key, None)
-            for change_key in tuple(self._level_changes):
-                if change_key[0][0] == event_id:
-                    del self._level_changes[change_key]
+            for key in tuple(self._level_changes):
+                if key[0] == event_id:
+                    del self._level_changes[key]
             for key in tuple(self._membership_removals):
                 if key[0] == event_id:
                     del self._membership_removals[key]
