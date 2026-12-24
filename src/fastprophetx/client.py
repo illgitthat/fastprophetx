@@ -954,6 +954,9 @@ class ProphetXClient:
                 headers["Authorization"] = f"Bearer {token}"
             try:
                 response = self._http().request(method, path, headers=headers, **kwargs)
+                # The body is read. httpx's stream points back at the response: a
+                # cycle that would keep both until a garbage collection.
+                response.stream = httpx.ByteStream(b"")
             except httpx.HTTPError as exc:
                 raise TransportError(
                     f"ProphetX {method} {path} transport failed",

@@ -633,6 +633,35 @@ def test_requests_move_to_a_new_connection_every_n_requests(monkeypatch: Any) ->
     assert all(c.is_closed for c in clients)
 
 
+def test_a_response_is_freed_without_the_garbage_collector() -> None:
+    import gc
+    import weakref
+
+    from fastprophetx import ProphetXClient
+
+    seen: list[Any] = []
+
+    def answer(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": {}})
+
+    client = ProphetXClient(
+        "public-test-key",
+        "private-test-key",
+        environment="sandbox",
+        transport=httpx.MockTransport(answer),
+    )
+    http = client._http()
+    http.event_hooks["response"].append(lambda r: seen.append(weakref.ref(r)))
+    gc.collect()
+    gc.disable()
+    try:
+        client._request("GET", "v1/ping", authenticated=False)
+        assert [ref() for ref in seen] == [None]
+    finally:
+        gc.enable()
+        client.close()
+
+
 _AMERICAN_LADDER = [-150, -110, 100, 150]
 _PROBABILITY_LADDER = [0.001, 0.37, 0.3725, 0.5, 0.515, 0.999]
 
