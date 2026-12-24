@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import gc
 import random
 import threading
 from collections.abc import Iterable
@@ -438,3 +439,84 @@ def test_update_to_one_strike_reuses_the_others() -> None:
     assert after["market_strikes"][0] is not before["market_strikes"][0]
     assert after["market_strikes"][1] is before["market_strikes"][1]
     assert len(before["market_strikes"][0]["selections"][0]) == 1
+
+
+def _garbage_after(work: Any) -> int:
+    """Objects that only the cyclic collector could free after ``work``."""
+    gc.collect()
+    gc.disable()
+    try:
+        work()
+        return gc.collect()
+    finally:
+        gc.enable()
+
+
+def test_updates_and_refreshes_leave_no_reference_cycles() -> None:
+    class Client:
+        def get_multiple_markets(self, _ids: object) -> dict[str, Any]:
+            return {"1": [market(10, "strike-1", -110)]}
+
+    store = MarketStore(Client())
+    store.refresh([1])
+
+    def work() -> None:
+        for price in range(-140, -110):
+            store.cache.apply_update(1, price_update(10, "strike-1", price))
+            store.markets([1])
+        store.refresh([1])
+
+    assert _garbage_after(work) == 0
+
+
+def test_clearing_an_event_frees_everything_kept_for_it() -> None:
+    class Client:
+        def get_multiple_markets(self, ids: Iterable[int]) -> dict[str, Any]:
+            return {str(e): [market(10 * e, f"strike-{e}", -110)] for e in ids}
+
+    def held(store: MarketStore) -> dict[str, int]:
+        return {
+            f"{type(owner).__name__}.{name}": len(value)
+            for owner in (store, store.cache)
+            for name, value in vars(owner).items()
+            if isinstance(value, dict | set)
+            # One integer per event, kept so that a response already on its
+            # way for a cleared event is recognized as old.
+            and name not in ("_invalidation_epoch_by_event", "_version_by_event")
+        }
+
+    store = MarketStore(Client())
+    store.refresh([1])
+    store.markets([1])
+    before = held(store)
+    for event_id in range(2, 30):
+        store.refresh([1, event_id])
+        store.cache.apply_update(
+            event_id, price_update(10 * event_id, f"strike-{event_id}", -105)
+        )
+        # Replaced by another selection: its reset outlives its key.
+        store.cache.apply_update(
+            event_id,
+            {"markets": [market(10 * event_id, "other", 120)]},
+            replace=True,
+        )
+        store.markets([1, event_id])
+        store.clear_event(event_id)
+    assert held(store) == before
+    assert store.markets([1])[1]
+
+
+def test_event_cleared_during_its_refresh_is_not_stored_again() -> None:
+    class Client:
+        store: MarketStore
+
+        def get_multiple_markets(self, ids: Iterable[int]) -> dict[str, Any]:
+            if 2 in ids:
+                self.store.clear_event(2)
+            return {str(e): [market(10 * e, f"strike-{e}", -110)] for e in ids}
+
+    client = Client()
+    store = client.store = MarketStore(client)
+    result = store.refresh([1, 2])
+    assert result[1] and result[2] == []
+    assert 2 not in store._materialized and 2 not in store._market_parts

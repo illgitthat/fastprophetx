@@ -19,6 +19,7 @@ _taker_order = attrgetter("probability")
 
 MarketKey = tuple[int, str, str, str]
 CacheCallback = Callable[[MarketSnapshot], None]
+SelectionLayout = dict[int, dict[str, tuple[MarketKey | None, ...]]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,10 +85,9 @@ class MarketCache:
         self._selection_resets: dict[MarketKey, float] = {}
         self._membership_removals: dict[MarketKey, float] = {}
         self._event_replace_at: dict[int, float] = {}
-        self._selection_keys_by_market: dict[
-            tuple[int, str],
-            tuple[MarketKey | None, ...],
-        ] = {}
+        # Event -> market -> its selections' keys by position. An event's dict is
+        # replaced, never changed, so a copy of the outer one is a snapshot.
+        self._selection_keys_by_event: SelectionLayout = {}
         self._selection_layout_observed_at: dict[tuple[int, str], float] = {}
         self._last_update_at_by_event: dict[int, float] = {}
         # Last sequence per (event, subtype) or, for payloads that identify a
@@ -190,7 +190,7 @@ class MarketCache:
             self._wall_clock() if received_at_wall is None else received_at_wall
         )
         with self._lock:
-            selection_layout = dict(self._selection_keys_by_market)
+            selection_layout = dict(self._selection_keys_by_event)
         groups = _extract_groups(
             payload,
             event_id,
@@ -235,10 +235,7 @@ class MarketCache:
             if replace:
                 self._event_replace_at[event_id] = received_mono
                 changed_any = True
-                for layout_key in tuple(self._selection_keys_by_market):
-                    if layout_key[0] == event_id:
-                        del self._selection_keys_by_market[layout_key]
-                        self._selection_layout_observed_at.pop(layout_key, None)
+                self._drop_layout_locked(event_id)
                 present_keys = {key for key, _, _ in groups}
                 stale_keys = self._event_keys_locked(event_id) - present_keys
                 for key in stale_keys:
@@ -318,9 +315,7 @@ class MarketCache:
                 self._store_snapshot_locked(key, snapshot)
                 changed.append(snapshot)
                 changed_any = True
-            self._selection_keys_by_market.update(layout_updates)
-            for layout_key in layout_updates:
-                self._selection_layout_observed_at[layout_key] = received_mono
+            self._store_layout_locked(layout_updates, received_mono)
             if changed_any:
                 self._last_update_at_by_event[event_id] = received_mono
                 self._condition.notify_all()
@@ -393,7 +388,7 @@ class MarketCache:
             self._wall_clock() if received_at_wall is None else received_at_wall
         )
         with self._lock:
-            selection_layout = dict(self._selection_keys_by_market)
+            selection_layout = dict(self._selection_keys_by_event)
         groups = _extract_groups(
             payload,
             event_id,
@@ -431,26 +426,18 @@ class MarketCache:
                 and event_replace_at > request.started_at_monotonic
             )
             newer_layouts = {
-                layout_key: layout
-                for layout_key, layout in self._selection_keys_by_market.items()
-                if layout_key[0] == event_id
-                and self._selection_layout_observed_at.get(layout_key, 0.0)
+                market_id: layout
+                for market_id, layout in self._selection_keys_by_event.get(
+                    event_id, {}
+                ).items()
+                if self._selection_layout_observed_at.get((event_id, market_id), 0.0)
                 > request.started_at_monotonic
             }
-            for layout_key in tuple(self._selection_keys_by_market):
-                if layout_key[0] == event_id:
-                    del self._selection_keys_by_market[layout_key]
-                    self._selection_layout_observed_at.pop(layout_key, None)
+            self._drop_layout_locked(event_id)
             if not newer_event_replace:
-                self._selection_keys_by_market.update(layout_updates)
-                for layout_key in layout_updates:
-                    self._selection_layout_observed_at[layout_key] = received_mono
-            self._selection_keys_by_market.update(newer_layouts)
-            for layout_key in newer_layouts:
-                self._selection_layout_observed_at[layout_key] = max(
-                    received_mono,
-                    self._selection_layout_observed_at.get(layout_key, 0.0),
-                )
+                self._store_layout_locked(layout_updates, received_mono)
+            if newer_layouts:
+                self._store_layout_locked({event_id: newer_layouts}, received_mono)
             if event_id in self._invalid_event_ids:
                 self._invalid_event_ids.discard(event_id)
                 changed_any = True
@@ -600,14 +587,15 @@ class MarketCache:
                 self._drop_snapshot_locked(key)
                 self._forget_key_locked(key)
                 self._observed_at_by_key.pop(key, None)
-                self._selection_resets.pop(key, None)
-                self._membership_removals.pop(key, None)
-            for key in tuple(self._level_changes):
-                if key[0] == event_id:
-                    del self._level_changes[key]
-            for key in tuple(self._membership_removals):
-                if key[0] == event_id:
-                    del self._membership_removals[key]
+            for changes in (
+                self._level_changes,
+                self._membership_removals,
+                self._selection_resets,
+            ):
+                # Also of selections already forgotten.
+                for key in tuple(changes):
+                    if key[0] == event_id:
+                        del changes[key]
             for scope in tuple(self._last_sequence):
                 if scope[0] == event_id:
                     del self._last_sequence[scope]
@@ -617,10 +605,7 @@ class MarketCache:
                 self._invalidation_epoch_by_event.get(event_id, 0) + 1
             )
             self._event_replace_at.pop(event_id, None)
-            for layout_key in tuple(self._selection_keys_by_market):
-                if layout_key[0] == event_id:
-                    del self._selection_keys_by_market[layout_key]
-                    self._selection_layout_observed_at.pop(layout_key, None)
+            self._drop_layout_locked(event_id)
             self._last_update_at_by_event.pop(event_id, None)
             self._seeded_event_ids.discard(event_id)
             self._seeding_event_ids.discard(event_id)
@@ -706,6 +691,19 @@ class MarketCache:
             snapshots.pop(key, None)
             if not snapshots:
                 del self._snapshots_by_event[key[0]]
+
+    def _store_layout_locked(self, layouts: SelectionLayout, at: float) -> None:
+        for event_id, markets in layouts.items():
+            self._selection_keys_by_event[event_id] = {
+                **self._selection_keys_by_event.get(event_id, {}),
+                **markets,
+            }
+            for market_id in markets:
+                self._selection_layout_observed_at[event_id, market_id] = at
+
+    def _drop_layout_locked(self, event_id: int) -> None:
+        for market_id in self._selection_keys_by_event.pop(event_id, ()):
+            self._selection_layout_observed_at.pop((event_id, market_id), None)
 
     def _bump_versions_locked(self, event_ids: Iterable[int]) -> None:
         for event_id in event_ids:
@@ -916,14 +914,27 @@ def _extract_groups(
     default_event_id: int,
     *,
     force_replace: bool,
-    selection_layout: dict[
-        tuple[int, str],
-        tuple[MarketKey | None, ...],
-    ],
+    selection_layout: SelectionLayout,
 ) -> list[tuple[MarketKey, list[dict[str, Any]], bool]]:
-    groups: list[tuple[MarketKey, list[dict[str, Any]], bool]] = []
+    reader = _GroupReader(force_replace, selection_layout)
+    reader.walk(payload, {"event_id": default_event_id}, force_replace)
+    return reader.groups
+
+
+class _GroupReader:
+    """The state of one ``_extract_groups`` call. Not nested functions: those
+    refer to each other through their scope, a cycle that keeps every raw level
+    until a garbage collection."""
+
+    __slots__ = ("force_replace", "groups", "selection_layout")
+
+    def __init__(self, force_replace: bool, selection_layout: SelectionLayout) -> None:
+        self.force_replace = force_replace
+        self.selection_layout = selection_layout
+        self.groups: list[tuple[MarketKey, list[dict[str, Any]], bool]] = []
 
     def walk(
+        self,
         value: Any,
         context: dict[str, Any],
         replace_hint: bool,
@@ -932,7 +943,7 @@ def _extract_groups(
     ) -> None:
         if isinstance(value, list):
             for item in value:
-                walk(
+                self.walk(
                     item,
                     context,
                     replace_hint,
@@ -960,18 +971,18 @@ def _extract_groups(
             current["outcome"] = value["name"]
 
         if _looks_like_level(value):
-            add_levels([value], current, replace_hint)
+            self.add_levels([value], current, replace_hint)
             return
 
         for key, child in value.items():
             if key == "markets":
-                walk(child, current, True)
+                self.walk(child, current, True)
             elif key == "market_strikes":
-                walk(child, current, True, preserve_market_id=True)
+                self.walk(child, current, True, preserve_market_id=True)
             elif key == "market_selections":
-                add_container(child, current, False)
+                self.add_container(child, current, False)
             elif key == "selections":
-                add_container(child, current, True)
+                self.add_container(child, current, True)
             elif key in {
                 "data",
                 "info",
@@ -980,32 +991,34 @@ def _extract_groups(
                 "update",
                 "result",
             }:
-                walk(child, current, replace_hint)
+                self.walk(child, current, replace_hint)
 
-    def add_container(value: Any, context: dict[str, Any], replace_hint: bool) -> None:
+    def add_container(
+        self, value: Any, context: dict[str, Any], replace_hint: bool
+    ) -> None:
         if not isinstance(value, list):
-            walk(value, context, replace_hint)
+            self.walk(value, context, replace_hint)
             return
         if not value:
             key = _key_from_context(context)
             if key is not None:
-                groups.append((key, [], force_replace or replace_hint))
+                self.groups.append((key, [], self.force_replace or replace_hint))
             return
         if value and all(isinstance(item, list) for item in value):
             event_id = context.get("event_id")
             market_id = context.get("market_id")
             known_layout = (
-                selection_layout.get((event_id, str(market_id)), ())
+                self.selection_layout.get(event_id, {}).get(str(market_id), ())
                 if isinstance(event_id, int) and market_id is not None
                 else ()
             )
             for index, item in enumerate(value):
                 if item:
-                    add_levels(item, context, True)
+                    self.add_levels(item, context, True)
                 elif index < len(known_layout):
                     known_key = known_layout[index]
                     if known_key is not None:
-                        groups.append((known_key, [], True))
+                        self.groups.append((known_key, [], True))
             return
         if all(isinstance(item, dict) for item in value):
             grouped: dict[MarketKey, list[dict[str, Any]]] = defaultdict(list)
@@ -1015,14 +1028,14 @@ def _extract_groups(
                     if key is not None:
                         grouped[key].append(item)
                 else:
-                    walk(item, context, replace_hint)
+                    self.walk(item, context, replace_hint)
             for key, levels in grouped.items():
-                groups.append((key, levels, force_replace or replace_hint))
+                self.groups.append((key, levels, self.force_replace or replace_hint))
             return
-        walk(value, context, replace_hint)
+        self.walk(value, context, replace_hint)
 
     def add_levels(
-        levels: Iterable[Any], context: dict[str, Any], replace_hint: bool
+        self, levels: Iterable[Any], context: dict[str, Any], replace_hint: bool
     ) -> None:
         grouped: dict[MarketKey, list[dict[str, Any]]] = defaultdict(list)
         for item in levels:
@@ -1032,20 +1045,30 @@ def _extract_groups(
             if key is not None:
                 grouped[key].append(item)
         for key, values in grouped.items():
-            groups.append((key, values, force_replace or replace_hint))
-
-    walk(payload, {"event_id": default_event_id}, force_replace)
-    return groups
+            self.groups.append((key, values, self.force_replace or replace_hint))
 
 
 def _extract_selection_layout(
     payload: dict[str, Any],
     default_event_id: int,
-    existing: dict[tuple[int, str], tuple[MarketKey | None, ...]],
-) -> dict[tuple[int, str], tuple[MarketKey | None, ...]]:
-    layouts: dict[tuple[int, str], tuple[MarketKey | None, ...]] = {}
+    existing: SelectionLayout,
+) -> SelectionLayout:
+    reader = _LayoutReader(existing)
+    reader.walk(payload, {"event_id": default_event_id})
+    return reader.layouts
+
+
+class _LayoutReader:
+    """The state of one ``_extract_selection_layout`` call (see _GroupReader)."""
+
+    __slots__ = ("existing", "layouts")
+
+    def __init__(self, existing: SelectionLayout) -> None:
+        self.existing = existing
+        self.layouts: SelectionLayout = {}
 
     def walk(
+        self,
         value: Any,
         context: dict[str, Any],
         *,
@@ -1053,7 +1076,7 @@ def _extract_selection_layout(
     ) -> None:
         if isinstance(value, list):
             for item in value:
-                walk(item, context, preserve_market_id=preserve_market_id)
+                self.walk(item, context, preserve_market_id=preserve_market_id)
             return
         if not isinstance(value, dict):
             return
@@ -1079,8 +1102,7 @@ def _extract_selection_layout(
             and isinstance(event, int)
             and market is not None
         ):
-            layout_key = (event, str(market))
-            previous = existing.get(layout_key, ())
+            previous = self.existing.get(event, {}).get(str(market), ())
             keys: list[MarketKey | None] = []
             for index, levels in enumerate(selections):
                 key = None
@@ -1097,11 +1119,11 @@ def _extract_selection_layout(
                 if key is None and index < len(previous):
                     key = previous[index]
                 keys.append(key)
-            layouts[layout_key] = tuple(keys)
+            self.layouts.setdefault(event, {})[str(market)] = tuple(keys)
 
         for key, child in value.items():
             if key == "market_strikes":
-                walk(child, current, preserve_market_id=True)
+                self.walk(child, current, preserve_market_id=True)
             elif key in {
                 "data",
                 "info",
@@ -1111,10 +1133,7 @@ def _extract_selection_layout(
                 "update",
                 "result",
             }:
-                walk(child, current)
-
-    walk(payload, {"event_id": default_event_id})
-    return layouts
+                self.walk(child, current)
 
 
 def _looks_like_level(value: dict[str, Any]) -> bool:

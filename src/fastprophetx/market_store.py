@@ -5,7 +5,8 @@ from __future__ import annotations
 import operator
 import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any, NamedTuple
 
 from .cache import EventDepthSnapshot, MarketCache, MarketKey
@@ -34,7 +35,9 @@ class MarketStore:
         self.disconnected_fallback_seconds = disconnected_fallback_seconds
         self._monotonic = monotonic
         self._lock = threading.RLock()
-        self._refresh_locks: dict[tuple[int, ...], threading.Lock] = {}
+        # Per set of events being refreshed: its lock and how many calls hold or
+        # await it; dropped with the last, since the sets keep changing.
+        self._refresh_locks: dict[tuple[int, ...], tuple[threading.Lock, int]] = {}
         self._structures: dict[int, list[dict[str, Any]]] = {}
         self._blueprints: dict[int, list[dict[str, Any]]] = {}
         self._reconciled_at: dict[int, float] = {}
@@ -77,13 +80,7 @@ class MarketStore:
         ids = _event_ids(event_ids)
         if not ids:
             return {}
-        lock_key = tuple(sorted(ids))
-        with self._lock:
-            refresh_lock = self._refresh_locks.setdefault(
-                lock_key,
-                threading.Lock(),
-            )
-        with refresh_lock:
+        with self._refreshing(tuple(sorted(ids))):
             if not force:
                 max_age = (
                     self.reconcile_seconds
@@ -131,10 +128,31 @@ class MarketStore:
             result: dict[int, list[dict[str, Any]]] = {}
             for event_id in ids:
                 with self._lock:
-                    result[event_id] = self._materialize_event_locked(
-                        self.cache.event_snapshot(event_id)
+                    # Not one cleared meanwhile: that would store it again.
+                    result[event_id] = (
+                        self._materialize_event_locked(
+                            self.cache.event_snapshot(event_id)
+                        )
+                        if event_id in self._structures
+                        else []
                     )
             return result
+
+    @contextmanager
+    def _refreshing(self, key: tuple[int, ...]) -> Iterator[None]:
+        with self._lock:
+            lock, users = self._refresh_locks.get(key, (threading.Lock(), 0))
+            self._refresh_locks[key] = (lock, users + 1)
+        try:
+            with lock:
+                yield
+        finally:
+            with self._lock:
+                users = self._refresh_locks[key][1] - 1
+                if users:
+                    self._refresh_locks[key] = (lock, users)
+                else:
+                    del self._refresh_locks[key]
 
     def _current_if_fresh_locked(
         self,
