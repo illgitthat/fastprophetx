@@ -5,7 +5,7 @@ import threading
 from collections.abc import Callable, Sequence
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 from fastprophetx import MarketCache, MarketStore, ProphetXWebSocket

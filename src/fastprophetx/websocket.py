@@ -14,7 +14,7 @@ from functools import partial
 from typing import Any
 from urllib.parse import quote
 
-import orjson
+import meteorjson as orjson
 from websockets.sync.client import connect
 
 from .cache import MarketCache

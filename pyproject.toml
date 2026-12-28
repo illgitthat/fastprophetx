@@ -9,13 +9,14 @@ authors = [{ name = "Adam Bloom" }]
 requires-python = ">=3.14"
 dependencies = [
     "httpx[http2]>=0.28.1",
-    "orjson>=3.11.3",
+    "meteorjson>=3.13,<4",
     "websockets>=15.0.1",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Typing :: Typed",
 ]
 
@@ -32,7 +33,7 @@ dev = [
 ]
 
 [build-system]
-requires = ["uv_build>=0.12.0,<0.13.0"]
+requires = ["uv_build>=0.14.0,<0.15.0"]
 build-backend = "uv_build"
 
 [tool.pytest.ini_options]
