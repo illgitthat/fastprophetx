@@ -5,7 +5,7 @@ from __future__ import annotations
 import operator
 import threading
 import time
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Generator, Iterable, Sequence
 from contextlib import contextmanager
 from typing import Any, NamedTuple
 
@@ -139,7 +139,7 @@ class MarketStore:
             return result
 
     @contextmanager
-    def _refreshing(self, key: tuple[int, ...]) -> Iterator[None]:
+    def _refreshing(self, key: tuple[int, ...]) -> Generator[None]:
         with self._lock:
             lock, users = self._refresh_locks.get(key, (threading.Lock(), 0))
             self._refresh_locks[key] = (lock, users + 1)

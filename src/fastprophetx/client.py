@@ -16,7 +16,7 @@ from enum import StrEnum
 from typing import Any, NamedTuple, Self
 
 import httpx
-import orjson
+import meteorjson as orjson
 
 from .errors import (
     AuthenticationError,
